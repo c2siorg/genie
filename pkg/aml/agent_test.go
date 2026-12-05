@@ -297,12 +297,10 @@ func TestAgentExtremeVelocity(t *testing.T) {
 			t.Fatalf("failed to decode response at velocity %d", i)
 		}
 
-		// After exceeding velocity threshold (2), should flag
-		if i >= 2 {
-			if !containsInList(resp.TriggeredRules, "velocity") {
-				t.Logf("velocity %d: expected velocity rule, got %v", i, resp.TriggeredRules)
-				// Don't fail - the scorer is new per call, so velocity tracking doesn't persist
-			}
+		// The agent reuses one scorer, so the hourly count persists across
+		// calls: the third transaction (i=2) is the first over the limit of 2.
+		if got, want := containsInList(resp.TriggeredRules, "velocity"), i >= 2; got != want {
+			t.Errorf("velocity %d: triggered = %v, want %v (rules %v)", i, got, want, resp.TriggeredRules)
 		}
 	}
 }

@@ -2,6 +2,7 @@ package aml
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 )
@@ -80,13 +81,12 @@ func TestScorerVelocity(t *testing.T) {
 		}
 		lastScore = score
 
-		// Velocity is checked before increment, so we need 3+ transactions to trigger
-		// (count=0 for txn 0, count=1 for txn 1, count=2 for txn 2, then increment
-		// so count=3 for txn 3, which exceeds limit of 2)
-		if i >= 3 {
-			if !containsRule(score.TriggeredRules, "velocity") {
-				t.Logf("velocity at txn %d: got rules %v (count was checked before increment)", i, score.TriggeredRules)
-			}
+		// With a limit of 2 per hour, transactions 1 and 2 (i=0,1) are within the
+		// limit and the third (i=2) is the first one over it.
+		gotVelocity := containsRule(score.TriggeredRules, "velocity")
+		if wantVelocity := i >= 2; gotVelocity != wantVelocity {
+			t.Errorf("txn %d (#%d in the hour, limit 2): velocity triggered = %v, want %v (rules %v)",
+				i, i+1, gotVelocity, wantVelocity, score.TriggeredRules)
 		}
 	}
 
@@ -298,4 +298,40 @@ func containsRule(rules []string, rule string) bool {
 		}
 	}
 	return false
+}
+
+// TestScorerVelocityBoundary pins the boundary of the velocity rule: with
+// MaxTransactionsPerHour = N, the first N transactions in the hour are not
+// flagged and transaction N+1 is, with the evidence naming that transaction's
+// position in the hour.
+func TestScorerVelocityBoundary(t *testing.T) {
+	cfg := DefaultAMLConfig()
+	cfg.MaxTransactionsPerHour = 3
+	scorer := NewDefaultScorer(cfg, NewMockBeneficiaryChecker())
+	profile := RiskProfile{UserID: "user-boundary", DailyLimit: 1000000}
+	ctx := context.Background()
+
+	for i := 1; i <= 5; i++ {
+		txn := Transaction{
+			ID:                 fmt.Sprintf("txn-boundary-%d", i),
+			UserID:             "user-boundary",
+			Amount:             1000,
+			BeneficiaryCountry: "US",
+			Timestamp:          time.Now(),
+		}
+		score, err := scorer.ScoreTransaction(ctx, txn, profile)
+		if err != nil {
+			t.Fatalf("txn %d: unexpected error: %v", i, err)
+		}
+		got := containsRule(score.TriggeredRules, "velocity")
+		if want := i > 3; got != want {
+			t.Fatalf("txn #%d in the hour (limit 3): velocity triggered = %v, want %v", i, got, want)
+		}
+		if i == 4 {
+			wantEvidence := "transaction count 4 exceeds threshold 3/hour"
+			if ev := score.Evidence["velocity"]; ev != wantEvidence {
+				t.Errorf("txn #4 evidence = %q, want %q", ev, wantEvidence)
+			}
+		}
+	}
 }
