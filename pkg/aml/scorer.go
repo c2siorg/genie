@@ -99,9 +99,9 @@ func (s *DefaultScorer) ScoreTransaction(ctx context.Context, txn Transaction, p
 	velocityScore := s.scoreVelocity(ctx, txn, profile)
 	if velocityScore > 0 {
 		rs.TriggeredRules = append(rs.TriggeredRules, "velocity")
-		hourCount, _ := s.velocityStore.GetHourlyCount(ctx, txn.UserID)
+		priorCount, _ := s.velocityStore.GetHourlyCount(ctx, txn.UserID)
 		rs.Evidence["velocity"] = fmt.Sprintf("transaction count %d exceeds threshold %d/hour",
-			hourCount, s.config.MaxTransactionsPerHour)
+			priorCount+1, s.config.MaxTransactionsPerHour)
 		rs.Score += s.config.WeightVelocity * velocityScore
 	}
 	// Increment velocity counter
@@ -154,13 +154,19 @@ func (s *DefaultScorer) scoreThreshold(txn Transaction, profile RiskProfile) flo
 }
 
 // scoreVelocity returns 0-100 based on transaction frequency.
+//
+// The store's count covers the transactions already seen this hour; the one
+// being scored is counted on top of it (the store is only incremented after
+// scoring), so with MaxTransactionsPerHour = N the (N+1)th transaction in the
+// hour is the first one flagged.
 func (s *DefaultScorer) scoreVelocity(ctx context.Context, txn Transaction, profile RiskProfile) float64 {
 	limit := s.config.MaxTransactionsPerHour
 	if limit <= 0 {
 		return 0
 	}
-	count, _ := s.velocityStore.GetHourlyCount(ctx, txn.UserID)
-	if count < limit {
+	priorCount, _ := s.velocityStore.GetHourlyCount(ctx, txn.UserID)
+	count := priorCount + 1 // include the transaction being scored
+	if count <= limit {
 		return 0
 	}
 	// Excess: how many over the limit?
