@@ -272,3 +272,32 @@ func TestPathSortingByCost(t *testing.T) {
 		}
 	}
 }
+
+// TestFindBestPathSumsRepeatedCurrency checks that two entries in the same
+// currency and direction add up instead of the later one replacing the earlier.
+func TestFindBestPathSumsRepeatedCurrency(t *testing.T) {
+	optimizer := NewMockPathOptimizer(NewMockQuoter(), NewMockLiquidityPoolManager())
+
+	paths, err := optimizer.FindBestPath(context.Background(), []NetAmount{
+		{Currency: "USD", Amount: 400_000.0},
+		{Currency: "USD", Amount: -100_000.0},
+		{Currency: "USD", Amount: -300_000.0},
+	})
+	if err != nil {
+		t.Fatalf("FindBestPath: %v", err)
+	}
+
+	var direct *SettlementPath
+	for i := range paths {
+		if paths[i].Route == RouteDirect && len(paths[i].CurrenciesInvolved) == 1 {
+			direct = &paths[i]
+		}
+	}
+	if direct == nil {
+		t.Fatalf("no same-currency direct path in %+v", paths)
+	}
+	// 10 bps of the full 400,000 USD outflow.
+	if want := 400.0; direct.EstimatedCostUSD != want {
+		t.Errorf("EstimatedCostUSD = %v, want %v (both USD outflows counted)", direct.EstimatedCostUSD, want)
+	}
+}
