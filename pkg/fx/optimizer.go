@@ -37,15 +37,16 @@ func (o *MockPathOptimizer) FindBestPath(ctx context.Context, netAmounts []NetAm
 		return nil, fmt.Errorf("no net amounts provided")
 	}
 
-	// Separate inflows and outflows
+	// Separate inflows and outflows. A currency can appear more than once in
+	// the same direction; its amounts add up.
 	inflows := make(map[string]float64)
 	outflows := make(map[string]float64)
 
 	for _, na := range netAmounts {
 		if na.Amount > 0 {
-			inflows[na.Currency] = na.Amount
+			inflows[na.Currency] += na.Amount
 		} else if na.Amount < 0 {
-			outflows[na.Currency] = -na.Amount
+			outflows[na.Currency] += -na.Amount
 		}
 	}
 
