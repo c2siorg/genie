@@ -1,7 +1,8 @@
-package web
+package handlers_test
 
 import (
 	"encoding/json"
+	"log/slog"
 	"net/http/httptest"
 	"reflect"
 	"slices"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/PratikDhanave/multi-agent-reference-architecture-go/pkg/auth"
 	"github.com/PratikDhanave/multi-agent-reference-architecture-go/pkg/opa"
+	"github.com/PratikDhanave/multi-agent-reference-architecture-go/pkg/web"
 	"github.com/PratikDhanave/multi-agent-reference-architecture-go/pkg/web/handlers"
 )
 
@@ -28,10 +30,10 @@ deny_reasons contains "missing sender" if count(input.message.from) == 0`,
 	if err != nil {
 		t.Fatal(err)
 	}
-	d := minimalDeps()
+	d := web.Deps{Health: &handlers.Health{}, Logger: slog.New(slog.DiscardHandler)}
 	d.Issuer = auth.NewIssuer([]byte("01234567890123456789012345678901"), "test", []string{"test"}, time.Hour)
 	d.OPAHandler = &handlers.OPAHandler{Engine: engine}
-	router := NewRouter(d)
+	router := web.NewRouter(d)
 	request := func(method, path, body string, role auth.Role, status int, dst any) {
 		t.Helper()
 		req := httptest.NewRequest(method, "/v1/governance/opa/"+path, strings.NewReader(body))
@@ -65,8 +67,13 @@ deny_reasons contains "missing sender" if count(input.message.from) == 0`,
 		t.Fatalf("unexpected rules: %v", rules)
 	}
 
-	var denied, allowed opa.DebugResult
-	request("POST", "debug", `{"message":{"from":"agent","type":"loan","content":"long text"}}`, auth.RoleAdmin, 200, &denied)
+	const sample = `{"message":{"id":"sample","from":"agent","type":"loan","content":"long text"}}`
+	var denied, allowed, evaluated opa.DebugResult
+	request("POST", "evaluate", sample, auth.RoleAdmin, 200, &evaluated)
+	request("POST", "debug", sample, auth.RoleAdmin, 200, &denied)
+	if evaluated.Decision != denied.Decision || !slices.Equal(evaluated.DenyReasons, denied.DenyReasons) {
+		t.Fatalf("debug disagrees with evaluate: %+v vs %+v", denied, evaluated)
+	}
 	if denied.Decision != "deny" || !slices.Equal(denied.DenyReasons, []string{"too long: loan"}) || len(denied.Clauses) != 2 {
 		t.Fatalf("unexpected denial: %+v", denied)
 	}

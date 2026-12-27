@@ -340,7 +340,7 @@ opa-test: ## Run OPA engine Go tests (inline Rego + integration)
 
 .PHONY: opa-debug-test
 opa-debug-test: ## Test the OPA debugger and rule listing
-	$(GO) test -count=1 -run '^TestOPADebug' ./pkg/web
+	$(GO) test -count=1 -run '^TestOPADebug' ./pkg/opa ./pkg/web/handlers
 
 .PHONY: opa-policy-test
 opa-policy-test: ## Run Rego unit tests with the opa CLI (requires opa in PATH)
