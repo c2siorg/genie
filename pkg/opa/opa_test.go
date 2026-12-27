@@ -2,6 +2,7 @@ package opa_test
 
 import (
 	"context"
+	"slices"
 	"testing"
 
 	"github.com/PratikDhanave/multi-agent-reference-architecture-go/pkg/governance"
@@ -78,6 +79,32 @@ func buildEngine(t *testing.T, cfg opa.PolicyConfig) *opa.Engine {
 // -------------------------------------------------------------------
 // Engine.Evaluate tests
 // -------------------------------------------------------------------
+
+func TestOPADebugMultipleDenials(t *testing.T) {
+	cfg := defaultCfg()
+	cfg.MaxContentLength = 1
+	e := buildEngine(t, cfg)
+	msg := goodMsg()
+	delete(msg.Metadata, "tenant_id")
+	result, err := e.Debug(t.Context(), msg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rules := e.Rules()
+	var reasons []string
+	for _, clause := range result.Clauses {
+		if clause.Result == governance.DecisionDeny {
+			if !slices.Contains(rules[clause.Module], clause.Rule) {
+				t.Fatalf("unlisted clause: %+v", clause)
+			}
+			reasons = append(reasons, clause.Reasons...)
+		}
+	}
+	slices.Sort(reasons)
+	if result.Decision != governance.DecisionDeny || len(reasons) != 2 || !slices.Equal(reasons, result.DenyReasons) {
+		t.Fatalf("unexpected trace: %+v", result)
+	}
+}
 
 func TestEngine_Allow_HappyPath(t *testing.T) {
 	e := buildEngine(t, defaultCfg())
