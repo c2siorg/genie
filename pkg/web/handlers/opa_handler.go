@@ -56,16 +56,11 @@ type evalResponse struct {
 	CheckedByID string   `json:"checked_by_id"`
 }
 
-// Evaluate handles POST /v1/governance/opa/evaluate.
-// It accepts a partial Message, evaluates it against the running OPA policy,
-// and returns the decision with all denial reasons.
-// Useful for testing policy changes before deploying, auditing edge cases,
-// and building admin tooling.
-func (h *OPAHandler) Evaluate(w http.ResponseWriter, r *http.Request) {
+func readEvalMessage(w http.ResponseWriter, r *http.Request) (protocol.Message, bool) {
 	var req evalRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, "invalid json", http.StatusBadRequest)
-		return
+		return protocol.Message{}, false
 	}
 
 	msg := protocol.NewMessage(
@@ -79,7 +74,38 @@ func (h *OPAHandler) Evaluate(w http.ResponseWriter, r *http.Request) {
 	if req.Message.ID != "" {
 		msg.ID = req.Message.ID
 	}
+	return msg, true
+}
 
+// Debug traces a sample message against the running policy.
+func (h *OPAHandler) Debug(w http.ResponseWriter, r *http.Request) {
+	msg, ok := readEvalMessage(w, r)
+	if !ok {
+		return
+	}
+	result, err := h.Engine.Debug(r.Context(), msg)
+	if err != nil {
+		http.Error(w, "policy evaluation failed", http.StatusInternalServerError)
+		return
+	}
+	respondJSON(w, http.StatusOK, result)
+}
+
+// ListRules returns the active policy modules and their entry points.
+func (h *OPAHandler) ListRules(w http.ResponseWriter, r *http.Request) {
+	respondJSON(w, http.StatusOK, h.Engine.Rules())
+}
+
+// Evaluate handles POST /v1/governance/opa/evaluate.
+// It accepts a partial Message, evaluates it against the running OPA policy,
+// and returns the decision with all denial reasons.
+// Useful for testing policy changes before deploying, auditing edge cases,
+// and building admin tooling.
+func (h *OPAHandler) Evaluate(w http.ResponseWriter, r *http.Request) {
+	msg, ok := readEvalMessage(w, r)
+	if !ok {
+		return
+	}
 	result, err := h.Engine.Evaluate(r.Context(), msg)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)

@@ -338,6 +338,10 @@ eval-laminar: ## Run multi-turn evals → Laminar traces (auto-loads .env; needs
 opa-test: ## Run OPA engine Go tests (inline Rego + integration)
 	$(GO) test -race -v -count=1 ./pkg/opa/...
 
+.PHONY: opa-debug-test
+opa-debug-test: ## Test the OPA debugger and rule listing
+	$(GO) test -count=1 -run '^TestOPADebug' ./pkg/web
+
 .PHONY: opa-policy-test
 opa-policy-test: ## Run Rego unit tests with the opa CLI (requires opa in PATH)
 	@which opa >/dev/null 2>&1 || (echo "opa CLI not found — install from https://www.openpolicyagent.org/docs/latest/#running-opa"; exit 1)

@@ -269,6 +269,8 @@ func NewRouter(d Deps) http.Handler {
 							r.Route("/opa", func(r chi.Router) {
 								r.Get("/health", d.OPAHandler.Health)
 								r.Get("/config", d.OPAHandler.GetConfig)
+								r.Post("/debug", d.OPAHandler.Debug)
+								r.Get("/rules", d.OPAHandler.ListRules)
 								r.Post("/evaluate", d.OPAHandler.Evaluate)
 								r.Post("/check-http", d.OPAHandler.CheckHTTP)
 							})
