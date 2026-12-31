@@ -1035,6 +1035,10 @@ walks k hops bidirectionally. The recommender uses
 `ExplainSpending(userID, 3)` to ground recommendations in specific paths
 — citation-style explainability instead of vector vibes.
 
+`agenttools.GraphRAGTools(graph)` exposes the graph to agents as
+`graph_query` and `graph_ingest`. The graph has no per-user access control:
+give each user their own `Graph`, or a query can reach other users' data.
+
 ---
 
 ## Reasoning patterns
