@@ -247,6 +247,17 @@ func (w *securityHeadersWriter) Write(b []byte) (int, error) {
 	return w.ResponseWriter.Write(b)
 }
 
+// Flush lets SSE handlers stream through the wrapper. Flushing sends the
+// headers, so they are injected first.
+func (w *securityHeadersWriter) Flush() {
+	if !w.headersWritten {
+		w.WriteHeader(http.StatusOK)
+	}
+	if f, ok := w.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
 // buildCSP constructs a Content-Security-Policy header from CSP directives.
 //
 // CSP directives are key-value pairs:

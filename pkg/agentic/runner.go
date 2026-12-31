@@ -1,9 +1,11 @@
 package agentic
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -47,14 +49,39 @@ type wireRequest struct {
 	Model    string        `json:"model"`
 	Messages []wireMessage `json:"messages"`
 	Tools    []wireTool    `json:"tools,omitempty"`
+	Stream   bool          `json:"stream,omitempty"`
 }
 
 type wireResponse struct {
-	Choices []struct {
-		Message      wireMessage `json:"message"`
-		FinishReason string      `json:"finish_reason"`
-	} `json:"choices"`
+	Choices []wireChoice `json:"choices"`
 }
+
+type wireChoice struct {
+	Message      wireMessage `json:"message"`
+	FinishReason string      `json:"finish_reason"`
+}
+
+// wireChunk is one `data:` payload of a streamed completion.
+type wireChunk struct {
+	Choices []struct {
+		Delta struct {
+			Content   string `json:"content"`
+			ToolCalls []struct {
+				Index *int `json:"index"`
+				wireToolCall
+			} `json:"tool_calls"`
+		} `json:"delta"`
+		FinishReason string `json:"finish_reason"`
+	} `json:"choices"`
+	Error json.RawMessage `json:"error"`
+}
+
+// Limits on what a streaming upstream can make the Runner hold in memory.
+const (
+	maxStreamLine      = 1 << 20 // one SSE line
+	maxStreamText      = 4 << 20 // text + tool-call arguments of one LLM call
+	maxStreamToolCalls = 128     // tool calls of one LLM call
+)
 
 // ─── Runner ────────────────────────────────────────────────────────────────
 
@@ -98,6 +125,9 @@ type Runner struct {
 	HTTPClient *http.Client
 	// Callbacks for streaming output and observability.
 	Callbacks Callbacks
+
+	// stream receives each token. Set only by RunStream, on its own copy.
+	stream func(token string) error
 }
 
 // New returns a Runner with default config (Ollama).
@@ -192,7 +222,11 @@ func (r *Runner) Run(ctx context.Context, userMessage string, history []Message)
 	var finalText string
 
 	for step := 0; step < maxSteps; step++ {
-		resp, err := r.callLLM(ctx, wire, tools)
+		call := r.callLLM
+		if r.stream != nil {
+			call = r.streamLLM
+		}
+		resp, err := call(ctx, wire, tools)
 		if err != nil {
 			return "", nil, fmt.Errorf("step %d: %w", step, err)
 		}
@@ -255,6 +289,11 @@ func (r *Runner) Run(ctx context.Context, userMessage string, history []Message)
 
 			if rejected {
 				finalText = "action denied by HITL approval"
+				if r.stream != nil {
+					if err := r.stream(finalText); err != nil {
+						return "", nil, err
+					}
+				}
 				break
 			}
 
@@ -267,7 +306,7 @@ func (r *Runner) Run(ctx context.Context, userMessage string, history []Message)
 
 		// ── No tool calls → final response ───────────────────────────────
 		finalText = contentString(assistantMsg.Content)
-		if r.Callbacks.OnToken != nil {
+		if r.stream == nil && r.Callbacks.OnToken != nil {
 			r.Callbacks.OnToken(finalText)
 		}
 		break
@@ -292,7 +331,11 @@ func (r *Runner) Run(ctx context.Context, userMessage string, history []Message)
 			if refined == finalText || refined == "" {
 				break // no improvement
 			}
-			if r.Callbacks.OnToken != nil {
+			if r.stream != nil {
+				if err := r.stream("\n[reflexion refined answer]\n" + refined); err != nil {
+					return "", nil, err
+				}
+			} else if r.Callbacks.OnToken != nil {
 				r.Callbacks.OnToken("\n[reflexion refined answer]\n")
 			}
 			finalText = refined
@@ -346,20 +389,218 @@ func (r *Runner) reflexionCycle(ctx context.Context, userMessage, currentAnswer 
 	return strings.TrimSpace(contentString(refineResp.Choices[0].Message.Content)), nil
 }
 
+// RunStream is Run with the model's text delivered as it is generated.
+//
+//	tokens, errs := runner.RunStream(ctx, "Hello", nil)
+//	for tok := range tokens {
+//	    fmt.Print(tok)
+//	}
+//	if err := <-errs; err != nil { ... }
+//
+// Read tokens until it closes, then errs, which holds at most one error and is
+// closed too. A caller that stops reading early must cancel ctx, or the
+// goroutine behind the channels stays blocked on the next token.
+//
+// Callbacks.OnToken fires once per delivered token, and callbacks run on that
+// goroutine. Text the model writes before a tool call is streamed as well; the
+// final answer alone goes to Callbacks.OnComplete. HTTPClient.Timeout, if set,
+// covers the whole of each streamed response.
+func (r *Runner) RunStream(ctx context.Context, userMessage string, history []Message) (<-chan string, <-chan error) {
+	tokens := make(chan string)
+	errs := make(chan error, 1)
+
+	streaming := *r
+	streaming.stream = func(token string) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		select {
+		case tokens <- token:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		if r.Callbacks.OnToken != nil {
+			r.Callbacks.OnToken(token)
+		}
+		return nil
+	}
+
+	go func() {
+		defer close(errs)
+		defer close(tokens)
+		if _, _, err := streaming.Run(ctx, userMessage, history); err != nil {
+			errs <- err
+		}
+	}()
+	return tokens, errs
+}
+
 // ─── HTTP helper ───────────────────────────────────────────────────────────
 
 func (r *Runner) callLLM(ctx context.Context, msgs []wireMessage, tools []wireTool) (wireResponse, error) {
-	body := wireRequest{
+	resp, err := r.postChat(ctx, wireRequest{
 		Model:    r.Config.Model,
 		Messages: msgs,
 		Tools:    tools,
+	})
+	if err != nil {
+		return wireResponse{}, err
 	}
+	defer func() { _ = resp.Body.Close() }()
+
+	b, _ := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
+	var out wireResponse
+	if err := json.Unmarshal(b, &out); err != nil {
+		return wireResponse{}, fmt.Errorf("LLM decode: %w", err)
+	}
+	return out, nil
+}
+
+// streamLLM is callLLM over SSE: it passes each text delta to r.stream and
+// returns the reassembled message.
+func (r *Runner) streamLLM(ctx context.Context, msgs []wireMessage, tools []wireTool) (wireResponse, error) {
+	resp, err := r.postChat(ctx, wireRequest{
+		Model:    r.Config.Model,
+		Messages: msgs,
+		Tools:    tools,
+		Stream:   true,
+	})
+	if err != nil {
+		return wireResponse{}, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	var (
+		text   strings.Builder
+		calls  toolCallDeltas
+		finish string
+		seen   bool // a choice arrived
+		size   int
+	)
+	br := bufio.NewReader(resp.Body)
+	for finish == "" {
+		line, err := readStreamLine(br)
+		if errors.Is(err, io.EOF) {
+			return wireResponse{}, fmt.Errorf("LLM stream: %w", io.ErrUnexpectedEOF)
+		}
+		if err != nil {
+			return wireResponse{}, fmt.Errorf("LLM stream: %w", err)
+		}
+		data, ok := bytes.CutPrefix(line, []byte("data:"))
+		if !ok {
+			continue // blank separator, comment, or another SSE field
+		}
+		data = bytes.TrimSpace(data)
+		if len(data) == 0 {
+			continue
+		}
+		if string(data) == "[DONE]" {
+			break
+		}
+
+		var chunk wireChunk
+		if err := json.Unmarshal(data, &chunk); err != nil {
+			return wireResponse{}, fmt.Errorf("LLM stream decode: %w", err)
+		}
+		if len(chunk.Error) > 0 && string(chunk.Error) != "null" {
+			return wireResponse{}, fmt.Errorf("LLM stream: %s", chunk.Error)
+		}
+		if len(chunk.Choices) == 0 {
+			continue // e.g. a usage-only chunk
+		}
+		seen = true
+		choice := chunk.Choices[0]
+
+		size += len(choice.Delta.Content)
+		for _, d := range choice.Delta.ToolCalls {
+			size += len(d.Function.Arguments)
+			calls.add(d.Index, d.wireToolCall)
+		}
+		if size > maxStreamText || len(calls.list) > maxStreamToolCalls {
+			return wireResponse{}, errors.New("LLM stream: response too large")
+		}
+		if choice.Delta.Content != "" {
+			text.WriteString(choice.Delta.Content)
+			if err := r.stream(choice.Delta.Content); err != nil {
+				return wireResponse{}, err
+			}
+		}
+		finish = choice.FinishReason
+	}
+
+	if !seen {
+		return wireResponse{}, nil
+	}
+	return wireResponse{Choices: []wireChoice{{
+		Message:      wireMessage{Role: "assistant", Content: text.String(), ToolCalls: calls.list},
+		FinishReason: finish,
+	}}}, nil
+}
+
+// readStreamLine returns the next line without its LF or CRLF, or an error if
+// it is longer than maxStreamLine. The last line may end at EOF.
+func readStreamLine(br *bufio.Reader) ([]byte, error) {
+	var line []byte
+	for {
+		part, err := br.ReadSlice('\n')
+		if len(line)+len(part) > maxStreamLine {
+			return nil, fmt.Errorf("line longer than %d bytes", maxStreamLine)
+		}
+		line = append(line, part...)
+		if errors.Is(err, bufio.ErrBufferFull) {
+			continue
+		}
+		if err != nil && (!errors.Is(err, io.EOF) || len(line) == 0) {
+			return nil, err
+		}
+		return bytes.TrimRight(line, "\r\n"), nil
+	}
+}
+
+// toolCallDeltas reassembles tool calls whose name and arguments arrive in
+// pieces, possibly interleaved.
+type toolCallDeltas struct {
+	list    []wireToolCall
+	byIndex map[int]int // upstream index → position in list
+}
+
+// add merges one delta. Some OpenAI-compatible servers omit the index, or send
+// index 0 for every call, so a new id also starts a new call.
+func (t *toolCallDeltas) add(index *int, d wireToolCall) {
+	pos, known := len(t.list)-1, len(t.list) > 0
+	if index != nil {
+		pos, known = t.byIndex[*index]
+	}
+	if !known || (d.ID != "" && t.list[pos].ID != "" && d.ID != t.list[pos].ID) {
+		pos = len(t.list)
+		t.list = append(t.list, wireToolCall{Type: "function"})
+	}
+	if index != nil {
+		if t.byIndex == nil {
+			t.byIndex = map[int]int{}
+		}
+		t.byIndex[*index] = pos
+	}
+
+	call := &t.list[pos]
+	if d.ID != "" {
+		call.ID = d.ID
+	}
+	if d.Function.Name != "" {
+		call.Function.Name = d.Function.Name
+	}
+	call.Function.Arguments += d.Function.Arguments
+}
+
+// postChat sends a chat-completion request and returns the 2xx response, whose
+// body the caller must close.
+func (r *Runner) postChat(ctx context.Context, body wireRequest) (*http.Response, error) {
 	raw, _ := json.Marshal(body)
 
 	endpoint := strings.TrimRight(r.Config.BaseURL, "/") + "/v1/chat/completions"
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(raw))
 	if err != nil {
-		return wireResponse{}, err
+		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	if r.Config.APIKey != "" {
@@ -372,20 +613,14 @@ func (r *Runner) callLLM(ctx context.Context, msgs []wireMessage, tools []wireTo
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return wireResponse{}, fmt.Errorf("LLM call: %w", err)
+		return nil, fmt.Errorf("LLM call: %w", err)
 	}
-	defer resp.Body.Close()
-
-	b, _ := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
 	if resp.StatusCode/100 != 2 {
-		return wireResponse{}, fmt.Errorf("LLM http %d: %s", resp.StatusCode, strings.TrimSpace(string(b)))
+		defer func() { _ = resp.Body.Close() }()
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
+		return nil, fmt.Errorf("LLM http %d: %s", resp.StatusCode, strings.TrimSpace(string(b)))
 	}
-
-	var out wireResponse
-	if err := json.Unmarshal(b, &out); err != nil {
-		return wireResponse{}, fmt.Errorf("LLM decode: %w", err)
-	}
-	return out, nil
+	return resp, nil
 }
 
 // ─── Helpers ───────────────────────────────────────────────────────────────
