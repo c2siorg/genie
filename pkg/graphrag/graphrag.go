@@ -14,6 +14,7 @@
 package graphrag
 
 import (
+	"maps"
 	"sync"
 
 	"github.com/PratikDhanave/multi-agent-reference-architecture-go/pkg/finance"
@@ -83,12 +84,12 @@ func (g *Graph) UpsertNode(n Node) {
 		g.nodes[n.ID] = n
 		return
 	}
-	for k, v := range n.Props {
-		if existing.Props == nil {
-			existing.Props = map[string]any{}
-		}
-		existing.Props[k] = v
-	}
+	// Get and Neighborhood hand out nodes that share this Props map, so merge
+	// into a fresh one instead of writing to a map a reader may hold.
+	props := make(map[string]any, len(existing.Props)+len(n.Props))
+	maps.Copy(props, existing.Props)
+	maps.Copy(props, n.Props)
+	existing.Props = props
 	if existing.Kind == "" {
 		existing.Kind = n.Kind
 	}
