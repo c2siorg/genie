@@ -188,6 +188,21 @@ data: Genie Financial Report ...
 
 Useful for real-time UI updates as agents fire.
 
+Add `"stream_answer": true` to the request to also get the model's answer to
+the question, token by token, after the report. Each token is a JSON string:
+
+```
+event: token
+data: "You"
+
+event: token
+data: " spent"
+```
+
+The connection closes when the answer is complete; an `error` event before
+that means it was cut short. Without the flag, or with `GENIE_LLM=mock`, the
+stream ends at `report`.
+
 ### `GET /v1/chat/ws` — WebSocket
 
 Bi-directional chat. Same auth + RBAC. Each inbound JSON is a question;

@@ -474,6 +474,7 @@ func run() error {
 			Documents:          docRepo,
 			Encryptor:          enc,
 			Timeout:            time.Duration(envInt("GENIE_STREAM_TIMEOUT", 90)) * time.Second,
+			Runner:             llmStack.AnswerRunner,
 			AIDisclosureBanner: aiPolicy.Consumer.AIDisclosureBanner,
 		},
 		ChatWS: &handlers.ChatWS{
