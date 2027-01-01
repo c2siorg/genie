@@ -52,3 +52,19 @@ func TestNeighborhood_HopBoundary(t *testing.T) {
 		t.Fatalf("2-hop should include a + b + c, got %+v", sub.Nodes)
 	}
 }
+
+func TestUpsertNode_DoesNotMutateReturnedNodes(t *testing.T) {
+	g := New()
+	g.UpsertNode(Node{ID: "txn:1", Kind: KindTransaction, Props: map[string]any{"currency": "INR"}})
+	before, _ := g.Get("txn:1")
+
+	g.UpsertNode(Node{ID: "txn:1", Props: map[string]any{"currency": "USD", "date": "2026-01-03"}})
+
+	if len(before.Props) != 1 || before.Props["currency"] != "INR" {
+		t.Errorf("upsert changed a node already returned to a caller: %+v", before.Props)
+	}
+	after, _ := g.Get("txn:1")
+	if after.Kind != KindTransaction || after.Props["currency"] != "USD" || after.Props["date"] != "2026-01-03" {
+		t.Errorf("props not merged: %+v", after)
+	}
+}
