@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -78,6 +80,7 @@ type ReflexionConfig struct {
 // Lesson 07: Runner{}.Run(...) auto-compacts when context fills up.
 // Lesson 09: Runner{Approver: hitl.NewCLIApprover(...)}.Run(...) — HITL.
 // Lesson 10: Runner{Memory: store, UserID: "u1"}.Run(...) — persistent memory.
+// Lesson 10: Runner{Episodic: em, SessionID: "s1"}.Run(...) — within-session memory.
 // Lesson 14: Runner{Reflexion: &ReflexionConfig{MaxRetries:1}}.Run(...) — self-critique.
 type Runner struct {
 	// Config holds model/provider/URL/system prompt settings.
@@ -91,6 +94,13 @@ type Runner struct {
 	Memory *memory.LongTermMemory
 	// UserID scopes memory reads/writes to a specific user.
 	UserID string
+	// Episodic injects this session's summary and recent turns into the system
+	// prompt, and records the new turn after each successful Run. Recording may
+	// call the Summariser before Run returns. Nil = disabled.
+	Episodic *memory.EpisodicMemory
+	// SessionID scopes Episodic; empty disables it. It must be unique across
+	// users, and Runs that share one should not overlap or turns interleave.
+	SessionID string
 	// Reflexion enables self-critique and answer refinement after the main
 	// agent loop finishes (lesson 14). Nil = disabled.
 	Reflexion *ReflexionConfig
@@ -150,6 +160,8 @@ func (r *Runner) Run(ctx context.Context, userMessage string, history []Message)
 	}
 
 	msgs := r.buildMessages(userMessage, history)
+	systemPrompt := msgs[0].Content
+	msgs[0].Content += r.episodicContext(history)
 
 	// ── Lesson 07: pre-compaction ──────────────────────────────────────────
 	if cfg.ContextThreshold > 0 && IsOverThreshold(msgs, cfg.ContextThreshold) {
@@ -303,8 +315,13 @@ func (r *Runner) Run(ctx context.Context, userMessage string, history []Message)
 		r.Callbacks.OnComplete(finalText)
 	}
 
-	// Convert wire back to Messages for caller.
-	return finalText, wireToMessages(wire), nil
+	r.recordTurn(ctx, userMessage, finalText)
+
+	// Convert wire back to Messages for caller, without the episodic snapshot:
+	// it is rebuilt on every Run and would pile up in the caller's history.
+	updated := wireToMessages(wire)
+	updated[0].Content = systemPrompt
+	return finalText, updated, nil
 }
 
 // reflexionCycle runs one critique→refine pass.
@@ -407,6 +424,57 @@ func (r *Runner) buildMessages(userMessage string, history []Message) []Message 
 	msgs = append(msgs, history...)
 	msgs = append(msgs, Message{Role: "user", Content: userMessage})
 	return msgs
+}
+
+// episodicContext formats the session snapshot as a system-prompt section.
+// Episodes the caller already passes in history are left out.
+func (r *Runner) episodicContext(history []Message) string {
+	if r.Episodic == nil || r.SessionID == "" {
+		return ""
+	}
+	summary, recent := r.Episodic.Snapshot(r.SessionID)
+
+	type turn struct{ role, content string }
+	inHistory := map[turn]int{}
+	for _, m := range history {
+		inHistory[turn{m.Role, m.Content}]++
+	}
+	// Keep each entry on one line so stored text cannot pose as another entry.
+	oneLine := strings.NewReplacer("\r\n", `\n`, "\n", `\n`, "\r", `\n`)
+
+	// Newest first, so a repeated message matches its latest episode.
+	var lines []string
+	for _, e := range slices.Backward(recent) {
+		if k := (turn{e.Role, e.Content}); inHistory[k] > 0 {
+			inHistory[k]--
+			continue
+		}
+		lines = append(lines, fmt.Sprintf("- %s: %s\n", e.Role, oneLine.Replace(e.Content)))
+	}
+	if summary != "" {
+		lines = append(lines, fmt.Sprintf("Summary of earlier turns: %s\n", oneLine.Replace(summary)))
+	}
+	if len(lines) == 0 {
+		return ""
+	}
+	slices.Reverse(lines)
+	return "\n\n## Conversation so far:\n" + strings.Join(lines, "")
+}
+
+// recordTurn appends a completed turn to episodic memory. The answer already
+// exists, so a summariser failure is logged rather than returned.
+func (r *Runner) recordTurn(ctx context.Context, userMessage, answer string) {
+	if r.Episodic == nil || r.SessionID == "" {
+		return
+	}
+	for _, m := range []Message{{Role: "user", Content: userMessage}, {Role: "assistant", Content: answer}} {
+		if m.Content == "" {
+			continue
+		}
+		if err := r.Episodic.Append(ctx, r.SessionID, m.Role, m.Content); err != nil {
+			slog.WarnContext(ctx, "agentic: episodic memory summarisation failed", "error", err)
+		}
+	}
 }
 
 func messagesToWire(msgs []Message) []wireMessage {
